@@ -15,7 +15,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     task::{Context, Poll},
     time::{Duration, Instant, UNIX_EPOCH},
@@ -28,9 +28,6 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use tower_http::services::ServeDir;
 
-// 2 MB max chunk per HTTP Range request: resolves end-of-file moov atoms quickly without buffering huge files
-const MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
-
 // ---------- Config & Data Models ----------
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -40,6 +37,10 @@ struct FolderConfig {
     max_mbps: u64,
     #[serde(default = "default_proxy_above_mb")]
     proxy_above_mb: u64,
+    #[serde(default = "default_buffer_ahead")]
+    buffer_ahead: usize,
+    #[serde(default = "default_scroll_delay_ms")]
+    scroll_delay_ms: u64,
 }
 
 fn default_max_mbps() -> u64 {
@@ -47,7 +48,15 @@ fn default_max_mbps() -> u64 {
 }
 
 fn default_proxy_above_mb() -> u64 {
-    25 // Auto-generate a lightweight 720p web proxy at startup for videos larger than 25 MB
+    25 // Auto-generate a lightweight 720p web proxy in background for videos larger than 25 MB
+}
+
+fn default_buffer_ahead() -> usize {
+    1 // Number of upcoming videos to buffer after the active video reaches canplay
+}
+
+fn default_scroll_delay_ms() -> u64 {
+    250 // Wait 250ms after scrolling stops before starting video streams
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -101,6 +110,8 @@ struct ClientState {
     follows: HashMap<String, bool>,
     comments: Vec<ClientComment>,
     creators: Vec<CreatorInfo>,
+    buffer_ahead: usize,
+    scroll_delay_ms: u64,
 }
 
 #[derive(Serialize, Clone)]
@@ -128,11 +139,13 @@ struct AppState {
     users_dir: PathBuf,
     thumbs_dir: PathBuf,
     web_dir: PathBuf,
-    videos: HashMap<String, ResolvedVideo>,
-    video_list: Vec<VideoMeta>,
+    videos: RwLock<HashMap<String, ResolvedVideo>>,
+    video_list: RwLock<Vec<VideoMeta>>,
     creators: Vec<CreatorInfo>,
     session_views: Mutex<HashSet<String>>,
     limiter: Arc<BandwidthLimiter>,
+    buffer_ahead: usize,
+    scroll_delay_ms: u64,
 }
 
 // ---------- Global Bandwidth Limiter ----------
@@ -158,7 +171,10 @@ impl BandwidthLimiter {
             return None;
         }
         let now_ms = self.start.elapsed().as_millis() as u64;
-        let cost_ms = ((bytes as u64).saturating_mul(1000) / self.bytes_per_sec).max(1);
+        let cost_ms = (bytes as u64).saturating_mul(1000) / self.bytes_per_sec;
+        if cost_ms == 0 {
+            return None;
+        }
 
         let mut prev = self.next_slot_ms.load(Ordering::Relaxed);
         loop {
@@ -171,8 +187,9 @@ impl BandwidthLimiter {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    if base > now_ms {
-                        return Some(Duration::from_millis(base - now_ms));
+                    let wait = base.saturating_sub(now_ms);
+                    if wait >= 5 {
+                        return Some(Duration::from_millis(wait));
                     } else {
                         return None;
                     }
@@ -341,20 +358,12 @@ fn check_ffmpeg() -> bool {
     if !available {
         eprintln!("⚠️  WARNING: 'ffmpeg' was not found on your system PATH!");
         eprintln!("   rusTok will still stream videos, but thumbnails and low-bandwidth proxies are disabled.");
-        eprintln!("   Install ffmpeg to enable them:");
-        #[cfg(target_os = "windows")]
-        eprintln!("     Windows : winget install Gyan.FFmpeg  (then restart your terminal)");
-        #[cfg(target_os = "linux")]
-        eprintln!("     Linux   : sudo apt install ffmpeg   (or sudo dnf install ffmpeg)");
-        #[cfg(target_os = "macos")]
-        eprintln!("     macOS   : brew install ffmpeg");
-        eprintln!();
     }
     available
 }
 
-fn generate_thumbnail(video_path: &StdPath, thumb_path: &StdPath, has_ffmpeg: bool) {
-    if !has_ffmpeg || thumb_path.exists() {
+fn generate_thumbnail_sync(video_path: &StdPath, thumb_path: &StdPath) {
+    if thumb_path.exists() {
         return;
     }
     let _ = Command::new("ffmpeg")
@@ -377,21 +386,19 @@ fn generate_thumbnail(video_path: &StdPath, thumb_path: &StdPath, has_ffmpeg: bo
         .status();
 }
 
-fn ensure_low_bw_proxy(
+fn cached_proxy_path(
     video_path: &StdPath,
     cache_dir: &StdPath,
     id: &str,
     threshold_bytes: u64,
-    has_ffmpeg: bool,
 ) -> Option<PathBuf> {
-    if !has_ffmpeg || threshold_bytes == 0 {
+    if threshold_bytes == 0 {
         return None;
     }
     let meta = std::fs::metadata(video_path).ok()?;
     if meta.len() <= threshold_bytes {
         return None;
     }
-
     let mtime = meta
         .modified()
         .ok()
@@ -399,22 +406,26 @@ fn ensure_low_bw_proxy(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let cache_key = fnv1a_hash(&format!("{id}:{}:{mtime}", meta.len()));
-    let proxy_path = cache_dir.join(format!("{cache_key}.mp4"));
+    Some(cache_dir.join(format!("{cache_key}.mp4")))
+}
 
+fn build_low_bw_proxy_sync(video_path: &StdPath, proxy_path: &StdPath, id: &str) -> bool {
     if proxy_path.exists() {
-        return Some(proxy_path);
+        return true;
     }
-
+    let len_mb = std::fs::metadata(video_path)
+        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+        .unwrap_or(0.0);
     println!(
-        "   transcoding 720p low-bandwidth proxy for {} ({:.1} MB)...",
+        "   [bg] transcoding 720p web proxy for {} ({:.1} MB)...",
         video_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(id),
-        meta.len() as f64 / (1024.0 * 1024.0)
+        len_mb
     );
 
-    let tmp_path = cache_dir.join(format!("{cache_key}.tmp.mp4"));
+    let tmp_path = proxy_path.with_extension("tmp.mp4");
     let ok = Command::new("ffmpeg")
         .args([
             "-y",
@@ -448,11 +459,11 @@ fn ensure_low_bw_proxy(
         .map(|s| s.success())
         .unwrap_or(false);
 
-    if ok && std::fs::rename(&tmp_path, &proxy_path).is_ok() {
-        Some(proxy_path)
+    if ok && std::fs::rename(&tmp_path, proxy_path).is_ok() {
+        true
     } else {
         let _ = std::fs::remove_file(&tmp_path);
-        None
+        false
     }
 }
 
@@ -473,6 +484,8 @@ fn load_or_create_folder_config(exe_dir: &StdPath) -> FolderConfig {
         folders: vec!["videos".to_string()],
         max_mbps: default_max_mbps(),
         proxy_above_mb: default_proxy_above_mb(),
+        buffer_ahead: default_buffer_ahead(),
+        scroll_delay_ms: default_scroll_delay_ms(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&cfg) {
         let _ = std::fs::write(&config_path, json);
@@ -480,13 +493,24 @@ fn load_or_create_folder_config(exe_dir: &StdPath) -> FolderConfig {
     cfg
 }
 
+struct MediaJob {
+    id: String,
+    video_path: PathBuf,
+    thumb_path: PathBuf,
+    target_proxy_path: Option<PathBuf>,
+}
+
 fn scan_configured_folders(
     exe_dir: &StdPath,
     thumbs_dir: &StdPath,
     cache_dir: &StdPath,
     cfg: &FolderConfig,
-    has_ffmpeg: bool,
-) -> (HashMap<String, ResolvedVideo>, Vec<VideoMeta>, Vec<String>) {
+) -> (
+    HashMap<String, ResolvedVideo>,
+    Vec<VideoMeta>,
+    Vec<String>,
+    Vec<MediaJob>,
+) {
     let _ = std::fs::create_dir_all(thumbs_dir);
     let _ = std::fs::create_dir_all(cache_dir);
     let threshold_bytes = cfg.proxy_above_mb.saturating_mul(1024 * 1024);
@@ -495,6 +519,7 @@ fn scan_configured_folders(
     let mut list = Vec::new();
     let mut configured_folders = Vec::new();
     let mut used_slugs = HashMap::<String, usize>::new();
+    let mut jobs = Vec::new();
 
     for raw_folder in &cfg.folders {
         let p = PathBuf::from(raw_folder);
@@ -549,11 +574,29 @@ fn scan_configured_folders(
 
                             let thumb_file = format!("{}.jpg", fnv1a_hash(&id));
                             let thumb_path = thumbs_dir.join(&thumb_file);
-                            generate_thumbnail(&vp, &thumb_path, has_ffmpeg);
 
-                            let proxy_path =
-                                ensure_low_bw_proxy(&vp, cache_dir, &id, threshold_bytes, has_ffmpeg);
-                            let has_proxy = proxy_path.is_some();
+                            let candidate_proxy =
+                                cached_proxy_path(&vp, cache_dir, &id, threshold_bytes);
+                            let proxy_ready = candidate_proxy
+                                .as_ref()
+                                .filter(|p| p.exists())
+                                .cloned();
+                            let has_proxy = proxy_ready.is_some();
+
+                            let need_thumb = !thumb_path.exists();
+                            let need_proxy = candidate_proxy.is_some() && !has_proxy;
+                            if need_thumb || need_proxy {
+                                jobs.push(MediaJob {
+                                    id: id.clone(),
+                                    video_path: vp.clone(),
+                                    thumb_path,
+                                    target_proxy_path: if need_proxy {
+                                        candidate_proxy
+                                    } else {
+                                        None
+                                    },
+                                });
+                            }
 
                             let meta = VideoMeta {
                                 id: id.clone(),
@@ -575,7 +618,7 @@ fn scan_configured_folders(
                                 ResolvedVideo {
                                     meta: meta.clone(),
                                     original_path: vp,
-                                    proxy_path,
+                                    proxy_path: proxy_ready,
                                 },
                             );
                             list.push(meta);
@@ -587,7 +630,7 @@ fn scan_configured_folders(
     }
 
     list.sort_by(|a, b| a.id.cmp(&b.id));
-    (map, list, configured_folders)
+    (map, list, configured_folders, jobs)
 }
 
 fn is_safe_rel_path(id: &str) -> bool {
@@ -602,7 +645,6 @@ struct IndexQuery {
     v: Option<String>,
 }
 
-// Serves index.html and injects Discord Open Graph video embed tags (respecting X-Forwarded-Proto for HTTPS proxies)
 async fn serve_index(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -614,7 +656,13 @@ async fn serve_index(
     };
 
     if let Some(vid_id) = q.v {
-        if let Some(resolved) = st.videos.get(&vid_id) {
+        let maybe_meta = st
+            .videos
+            .read()
+            .unwrap()
+            .get(&vid_id)
+            .map(|r| r.meta.clone());
+        if let Some(meta) = maybe_meta {
             let proto = headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
@@ -627,11 +675,11 @@ async fn serve_index(
                 .unwrap_or("127.0.0.1:7878");
             let origin = format!("{proto}://{host}");
 
-            let title = html_escape(&resolved.meta.name);
-            let creator = html_escape(&resolved.meta.creator);
-            let page_url = format!("{origin}/?v={}", encode_uri_path(&resolved.meta.id));
-            let video_url = format!("{origin}{}", resolved.meta.url);
-            let thumb_url = format!("{origin}{}", resolved.meta.thumb_url);
+            let title = html_escape(&meta.name);
+            let creator = html_escape(&meta.creator);
+            let page_url = format!("{origin}/?v={}", encode_uri_path(&meta.id));
+            let video_url = format!("{origin}{}", meta.url);
+            let thumb_url = format!("{origin}{}", meta.thumb_url);
 
             let og_tags = format!(
                 r#"
@@ -658,7 +706,7 @@ async fn serve_index(
 }
 
 async fn api_videos(State(st): State<Arc<AppState>>) -> Json<Vec<VideoMeta>> {
-    Json(st.video_list.clone())
+    Json(st.video_list.read().unwrap().clone())
 }
 
 async fn api_state(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Json<ClientState> {
@@ -685,10 +733,10 @@ async fn api_state(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         })
         .collect();
 
+    let vlist = st.video_list.read().unwrap().clone();
     let mut creators = st.creators.clone();
     for cr in &mut creators {
-        cr.total_views = st
-            .video_list
+        cr.total_views = vlist
             .iter()
             .filter(|v| v.creator == cr.handle)
             .map(|v| *g.views.get(&v.id).unwrap_or(&0))
@@ -702,6 +750,8 @@ async fn api_state(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Json<
         follows: ustore.follows,
         comments,
         creators,
+        buffer_ahead: st.buffer_ahead,
+        scroll_delay_ms: st.scroll_delay_ms,
     })
 }
 
@@ -841,23 +891,26 @@ async fn serve_thumb(State(st): State<Arc<AppState>>, Path(file): Path<String>) 
         return StatusCode::BAD_REQUEST.into_response();
     }
     let path = st.thumbs_dir.join(&file);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/jpeg")
-            .header(header::CACHE_CONTROL, "public, max-age=86400")
-            .body(Body::from(bytes))
-            .unwrap(),
+    match tokio::fs::File::open(&path).await {
+        Ok(f) => {
+            let stream = ReaderStream::new(f);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
         Err(_) => {
             let fallback_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="640" viewBox="0 0 360 640">
   <rect width="360" height="640" fill="#181818"/>
   <text x="50%" y="48%" fill="#fe2c55" font-family="sans-serif" font-size="22" font-weight="bold" text-anchor="middle">rusTok</text>
-  <text x="50%" y="53%" fill="#777" font-family="sans-serif" font-size="13" text-anchor="middle">No Thumbnail (Install ffmpeg)</text>
+  <text x="50%" y="53%" fill="#777" font-family="sans-serif" font-size="13" text-anchor="middle">Loading Preview...</text>
 </svg>"##;
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "image/svg+xml")
-                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::CACHE_CONTROL, "no-store")
                 .body(Body::from(fallback_svg))
                 .unwrap()
         }
@@ -873,27 +926,29 @@ async fn stream_video_inner(
     if !is_safe_rel_path(&id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(resolved) = st.videos.get(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let target_path = {
+        let map = st.videos.read().unwrap();
+        let Some(resolved) = map.get(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !force_hd {
+            resolved
+                .proxy_path
+                .clone()
+                .unwrap_or_else(|| resolved.original_path.clone())
+        } else {
+            resolved.original_path.clone()
+        }
     };
 
-    let target_path = if !force_hd {
-        resolved
-            .proxy_path
-            .as_ref()
-            .unwrap_or(&resolved.original_path)
-    } else {
-        &resolved.original_path
-    };
-
-    let Ok(meta) = tokio::fs::metadata(target_path).await else {
+    let Ok(meta) = tokio::fs::metadata(&target_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let len = meta.len();
     if len == 0 {
         return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
     }
-    let ctype = mime_for(target_path);
+    let ctype = mime_for(&target_path);
 
     let range = headers
         .get(header::RANGE)
@@ -904,42 +959,43 @@ async fn stream_video_inner(
         Some(r) => {
             let mut it = r.split('-');
             let a: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let req_b: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(len - 1);
-            let b = req_b.min(a.saturating_add(MAX_RANGE_CHUNK - 1)).min(len - 1);
+            let b: u64 = it
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(len - 1)
+                .min(len - 1);
             if a > b {
                 return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             }
             (a, b, StatusCode::PARTIAL_CONTENT)
         }
-        None => {
-            let b = (MAX_RANGE_CHUNK - 1).min(len - 1);
-            (0, b, StatusCode::PARTIAL_CONTENT)
-        }
+        // No Range header -> send complete file (200 OK) so Save/Download never truncates
+        None => (0, len - 1, StatusCode::OK),
     };
 
-    let mut file = match tokio::fs::File::open(target_path).await {
+    let mut file = match tokio::fs::File::open(&target_path).await {
         Ok(f) => f,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+    if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
-    let chunk_len = end - start + 1;
-    let limited_reader = tokio::io::AsyncReadExt::take(file, chunk_len);
+    let send_len = end - start + 1;
+    let limited_reader = tokio::io::AsyncReadExt::take(file, send_len);
     let throttled = ThrottledReader {
         inner: limited_reader,
         limiter: Arc::clone(&st.limiter),
         sleep: None,
     };
-    let stream = ReaderStream::with_capacity(throttled, 32 * 1024);
+    let stream = ReaderStream::with_capacity(throttled, 64 * 1024);
 
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, ctype)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, chunk_len.to_string())
-        .header(header::CACHE_CONTROL, "public, max-age=3600");
+        .header(header::CONTENT_LENGTH, send_len.to_string())
+        .header(header::CACHE_CONTROL, "private, max-age=3600");
 
     if status == StatusCode::PARTIAL_CONTENT {
         builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
@@ -1005,20 +1061,9 @@ async fn main() {
     let folder_cfg = load_or_create_folder_config(&exe_dir);
     println!("🦀 rusTok server starting...");
     let has_ffmpeg = check_ffmpeg();
-    if has_ffmpeg {
-        println!(
-            "   scanning folders, generating thumbnails & proxies (>{} MB)...",
-            folder_cfg.proxy_above_mb
-        );
-    }
 
-    let (videos_map, video_list, configured_folders) = scan_configured_folders(
-        &exe_dir,
-        &thumbs_dir,
-        &cache_dir,
-        &folder_cfg,
-        has_ffmpeg,
-    );
+    let (videos_map, video_list, configured_folders, bg_jobs) =
+        scan_configured_folders(&exe_dir, &thumbs_dir, &cache_dir, &folder_cfg);
 
     let mut creator_handles: Vec<String> = configured_folders
         .into_iter()
@@ -1053,6 +1098,8 @@ async fn main() {
     println!("   config file    : {}", exe_dir.join("folders.json").display());
     println!("   folders loaded : {}", creators.len());
     println!("   videos indexed : {}", video_list.len());
+    println!("   buffer ahead   : {} video(s)", folder_cfg.buffer_ahead);
+    println!("   scroll delay   : {} ms", folder_cfg.scroll_delay_ms);
     println!(
         "   bandwidth cap  : {} Mbps ({:.2} MB/s)",
         folder_cfg.max_mbps,
@@ -1065,14 +1112,45 @@ async fn main() {
         users_dir,
         thumbs_dir,
         web_dir: web_dir.clone(),
-        videos: videos_map,
-        video_list,
+        videos: RwLock::new(videos_map),
+        video_list: RwLock::new(video_list),
         creators,
         session_views: Mutex::new(HashSet::new()),
         limiter: Arc::new(BandwidthLimiter::new(folder_cfg.max_mbps)),
+        buffer_ahead: folder_cfg.buffer_ahead,
+        scroll_delay_ms: folder_cfg.scroll_delay_ms,
     });
 
     save_global(&state).await;
+
+    if has_ffmpeg && !bg_jobs.is_empty() {
+        let bg_state = Arc::clone(&state);
+        println!("   [bg] queued {} thumbnail/proxy job(s)...", bg_jobs.len());
+        tokio::task::spawn_blocking(move || {
+            for job in bg_jobs {
+                generate_thumbnail_sync(&job.video_path, &job.thumb_path);
+                if let Some(proxy_target) = job.target_proxy_path {
+                    if build_low_bw_proxy_sync(&job.video_path, &proxy_target, &job.id) {
+                        let encoded_id = encode_uri_path(&job.id);
+                        if let Ok(mut map) = bg_state.videos.write() {
+                            if let Some(entry) = map.get_mut(&job.id) {
+                                entry.proxy_path = Some(proxy_target);
+                                entry.meta.has_proxy = true;
+                                entry.meta.hd_url = Some(format!("/video-hd/{encoded_id}"));
+                            }
+                        }
+                        if let Ok(mut list) = bg_state.video_list.write() {
+                            if let Some(item) = list.iter_mut().find(|v| v.id == job.id) {
+                                item.has_proxy = true;
+                                item.hd_url = Some(format!("/video-hd/{encoded_id}"));
+                            }
+                        }
+                    }
+                }
+            }
+            println!("   [bg] all thumbnails and proxies finished.");
+        });
+    }
 
     let app = Router::new()
         .route("/", get(serve_index))
