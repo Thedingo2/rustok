@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>rusTok 🦀</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="layout">
+
+        <!-- Left sidebar matching TikTok layout -->
+        <aside class="sidebar">
+            <div class="logo"><svg class="ic"><use href="icons.svg#i-crab" /></svg> <span>rus<strong>Tok</strong></span></div>
+            <nav>
+                <div class="nav-item active" data-nav="foryou"><svg class="ic"><use href="icons.svg#i-foryou" /></svg>For You</div>
+                <div class="nav-item dummy"><svg class="ic"><use href="icons.svg#i-shop" /></svg>Shop</div>
+                <div class="nav-item" data-nav="explore"><svg class="ic"><use href="icons.svg#i-explore" /></svg>Explore</div>
+                <div class="nav-item" data-nav="following"><svg class="ic"><use href="icons.svg#i-following" /></svg>Following</div>
+                <div class="nav-item dummy"><svg class="ic"><use href="icons.svg#i-live" /></svg>LIVE</div>
+            </nav>
+
+            <div class="login-btn" id="loginBtn"><svg class="ic"><use href="icons.svg#i-user" /></svg><span id="loginLabel">Log in</span></div>
+
+            <!-- Company & footer links directly under Log in -->
+            <div class="sidebar-footer">
+                <div class="footer-divider"></div>
+                <div class="footer-group">
+                    <span class="footer-heading">Company</span>
+                    <span class="footer-link" id="openInfoBtn">rusTok Info</span>
+                </div>
+                <span class="dummy footer-muted">Program</span>
+                <span class="dummy footer-muted">Terms &amp; Policies</span>
+                <span class="footer-copy">© 2026 rusTok</span>
+            </div>
+        </aside>
+
+        <!-- Main content area -->
+        <main class="main-stage">
+
+            <!-- 1. For You Infinite Feed -->
+            <section class="feed-wrap" id="viewForyou">
+                <div class="feed-filter-banner" id="feedFilterBanner" hidden>
+                    <span id="feedFilterLabel">Showing @folder</span>
+                    <button id="clearFeedFilter">Show All Shuffle</button>
+                </div>
+
+                <div class="feed" id="feed"></div>
+
+                <!-- TikTok-style floating Up / Down navigation buttons on the right -->
+                <div class="nav-arrows" id="navArrows">
+                    <button class="arrow-btn" id="prevVideoBtn" title="Previous video (Up / K)" aria-label="Previous video">
+                        <svg class="ic" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"></polyline></svg>
+                    </button>
+                    <button class="arrow-btn" id="nextVideoBtn" title="Next video (Down / J)" aria-label="Next video">
+                        <svg class="ic" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                    </button>
+                </div>
+
+                <div class="empty" id="emptyMsg" hidden>
+                    <h2>No videos 😢</h2>
+                    <p>Drop mp4/webm/mov files into your configured folders in <code>folders.json</code></p>
+                </div>
+            </section>
+
+            <!-- 2. Explore Grid View -->
+            <section class="explore-wrap" id="viewExplore" hidden>
+                <div class="explore-cats" id="exploreCats"></div>
+                <div class="explore-scroll">
+                    <div class="explore-hero" id="exploreHero"></div>
+                    <div class="explore-grid" id="exploreGrid"></div>
+                </div>
+            </section>
+
+            <!-- 3. Following (Folders as Users) View -->
+            <section class="following-wrap" id="viewFollowing" hidden>
+                <div class="following-header">
+                    <div>
+                        <h2>Following Folders</h2>
+                        <p>Each folder in <code>folders.json</code> acts as a creator channel.</p>
+                    </div>
+                    <button class="primary-btn" id="watchFollowedBtn">Watch Following Feed</button>
+                </div>
+                <div class="following-grid" id="followingGrid"></div>
+            </section>
+
+        </main>
+
+        <!-- Comments drawer -->
+        <aside class="comments" id="commentsPanel" hidden>
+            <div class="comments-head">
+                <span id="commentsCount">0 comments</span>
+                <button class="close-btn" id="closeComments">✕</button>
+            </div>
+            <div class="comments-list" id="commentsList"></div>
+            <div class="comments-input">
+                <input type="text" id="commentText" placeholder="Add comment..." maxlength="300">
+                <button id="postComment">Post</button>
+            </div>
+        </aside>
+    </div>
+
+    <!-- Username Login Modal -->
+    <div class="modal" id="loginModal" hidden>
+        <div class="modal-box">
+            <div class="comments-head">
+                <span>Log in to rusTok</span>
+                <button class="close-btn" id="closeLogin">✕</button>
+            </div>
+            <div class="login-body">
+                <p class="login-hint">Enter a username to save your likes, follows, and comments. Use the same name in any browser to load your profile.</p>
+                <input type="text" id="usernameInput" placeholder="Username (e.g. shiftle)" maxlength="24" autocomplete="off">
+                <button id="saveUsernameBtn">Continue</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- rusTok Info (Company) Modal -->
+    <div class="modal" id="infoModal" hidden>
+        <div class="modal-box info-modal-box">
+            <div class="comments-head">
+                <span>🦀 rusTok Info — Proudly Synthetic</span>
+                <button class="close-btn" id="closeInfo">✕</button>
+            </div>
+            <div class="info-body">
+                <div class="info-badge">100% CERTIFIED ORGANIC AI SLOP</div>
+                <h3>Engineered in Rust, Hallucinated to Perfection.</h3>
+                <p>
+                    Welcome to <strong>rusTok</strong>—the shameless, high-performance, low-bandwidth TikTok knockoff nobody asked for, written in memory-safe <strong>Rust</strong> so our bugs panic cleanly instead of segfaulting.
+                </p>
+                <div class="credits-card">
+                    <div class="credit-row">
+                        <span class="role">Lead Code Monkeys &amp; Token Burners</span>
+                        <span class="who">Gemini &amp; Qwen 4 (AI Agents)</span>
+                    </div>
+                    <div class="credit-row">
+                        <span class="role">Product Manager &amp; Chief Vibe Director</span>
+                        <span class="who">@Shiftle</span>
+                    </div>
+                    <div class="credit-row">
+                        <span class="role">Artisanal Hand-Written Lines of Code</span>
+                        <span class="who">0 (Zero. Not even the comments.)</span>
+                    </div>
+                </div>
+                <p class="info-snark">
+                    Yes, we know this entire app is pure, unfiltered AI slop. No, we are not ashamed of it—in fact, we compiled it in <code>--release</code> mode so it serves slop at blazingly fast speeds on less than 10 Mbps.
+                </p>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+    <script src="app.js"></script>
+</body>
+</html>

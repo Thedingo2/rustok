@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Runtime data, user profiles & generated caches
+/videos/
+/thumbs/
+/cache/
+/users/
+data.json
+folders.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
