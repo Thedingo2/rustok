@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const feed = $("feed");
 
-let state = null;           // {user, views, likes, follows, comments, creators}
+let state = null;           // {user, views, likes, follows, comments, creators, buffer_ahead, scroll_delay_ms}
 let allVideos = [];         // Raw list from /api/videos
 let activePool = [];        // Filtered list currently feeding the infinite loop
 let shuffleBag = [];        // No-repeat shuffle queue
@@ -14,13 +14,223 @@ let activeView = "foryou";
 let activeFeedFilter = null; // null | { type: "creator", value: "@meme" } | { type: "following" }
 let exploreCategory = "All";
 
+// ---------- Streaming Queue, Dwell Timer, Stall Watchdog & Abort-on-Skip ----------
+const MAX_RETRIES = 2;
+const STALL_TIMEOUT_MS = 8500;
+const completedCards = new Set(); // card indices whose video reached canplaythrough/ended
+let settleTimer = null;
+let queueGeneration = 0;
+
+const getBufferAhead = () =>
+  typeof state?.buffer_ahead === "number" ? Math.max(0, state.buffer_ahead) : 1;
+const getScrollDelayMs = () =>
+  typeof state?.scroll_delay_ms === "number" ? Math.max(0, state.scroll_delay_ms) : 250;
+
 const icon = (id) => `<svg class="ic"><use href="icons.svg#${id}"/></svg>`;
 
 const encodeVideoPath = (prefix, id) =>
   prefix + id.split("/").map(encodeURIComponent).join("/");
 
-const safeVideoUrl = (id) => encodeVideoPath("/video/", id);
-const safeHdVideoUrl = (id) => encodeVideoPath("/video-hd/", id);
+const safeVideoUrl = (id, retry = 0) => {
+  const base = encodeVideoPath("/video/", id);
+  return retry > 0 ? `${base}?r=${retry}` : base;
+};
+const safeHdVideoUrl = (id, retry = 0) => {
+  const base = encodeVideoPath("/video-hd/", id);
+  return retry > 0 ? `${base}?r=${retry}` : base;
+};
+
+function cardTargetUrl(card, v, retry = 0) {
+  return card?.dataset.hd === "1" ? safeHdVideoUrl(v.id, retry) : safeVideoUrl(v.id, retry);
+}
+
+function setBufferingUI(card, isBuffering) {
+  const shell = card?.querySelector(".player-shell");
+  if (!shell) return;
+  shell.classList.toggle("is-buffering", isBuffering);
+}
+
+function setErrorUI(card, hasError, msg = "Video failed to load") {
+  const shell = card?.querySelector(".player-shell");
+  if (!shell) return;
+  shell.classList.toggle("has-error", hasError);
+  const label = shell.querySelector(".error-text");
+  if (label) label.textContent = msg;
+}
+
+function clearStallTimer(vid) {
+  if (vid._stallTimer) {
+    clearTimeout(vid._stallTimer);
+    vid._stallTimer = null;
+  }
+}
+
+function armStallWatchdog(card, vid, v, isActive) {
+  clearStallTimer(vid);
+  vid._stallTimer = setTimeout(() => {
+    vid._stallTimer = null;
+    if (!vid.src || card.dataset.loaded === "1") return;
+    const retries = Number(card.dataset.retries || "0");
+    if (retries < MAX_RETRIES) {
+      const nextRetry = retries + 1;
+      card.dataset.retries = String(nextRetry);
+      setBufferingUI(card, true);
+      setErrorUI(card, false);
+      vid.src = cardTargetUrl(card, v, nextRetry);
+      vid.load();
+      if (isActive && !card.querySelector(".player-shell")?.classList.contains("user-paused")) {
+        vid.play().catch(() => {});
+      }
+      armStallWatchdog(card, vid, v, isActive);
+    } else {
+      abortCardStream(card);
+      setBufferingUI(card, false);
+      setErrorUI(card, true, "Stream timed out");
+    }
+  }, STALL_TIMEOUT_MS);
+}
+
+function abortCardStream(card) {
+  const vid = card?.querySelector("video");
+  if (!vid) return;
+  clearStallTimer(vid);
+  vid.pause();
+  // Only drop unfinished streams; keep already-buffered videos intact so scrolling back up is instant
+  if (card.dataset.loaded !== "1" && vid.getAttribute("src")) {
+    vid.removeAttribute("src");
+    vid.load();
+    card.dataset.attached = "0";
+  }
+  setBufferingUI(card, false);
+}
+
+function attachAndStreamCard(card, v, idx, isActive) {
+  const vid = card.querySelector("video");
+  const shell = card.querySelector(".player-shell");
+  if (!vid) return;
+
+  setErrorUI(card, false);
+  const desiredPreload = isActive ? "auto" : "metadata";
+  if (vid.preload !== desiredPreload) {
+    vid.preload = desiredPreload;
+  }
+
+  if (card.dataset.attached !== "1" || !vid.getAttribute("src")) {
+    const retries = Number(card.dataset.retries || "0");
+    card.dataset.attached = "1";
+    card.dataset.loaded = "0";
+    if (isActive) setBufferingUI(card, true);
+    vid.src = cardTargetUrl(card, v, retries);
+    armStallWatchdog(card, vid, v, isActive);
+  } else if (isActive && vid.readyState < 3) {
+    setBufferingUI(card, true);
+    armStallWatchdog(card, vid, v, true);
+  }
+
+  if (isActive && activeView === "foryou" && !shell?.classList.contains("user-paused")) {
+    vid.play().catch(() => {});
+  }
+}
+
+function waitForCardReady(card, gen) {
+  return new Promise((resolve) => {
+    const vid = card?.querySelector("video");
+    if (!vid || card.dataset.loaded === "1" || vid.readyState >= 3) {
+      resolve(true);
+      return;
+    }
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      vid.removeEventListener("canplay", onReady);
+      vid.removeEventListener("loadeddata", onReady);
+      vid.removeEventListener("error", onErr);
+      clearInterval(pollGen);
+      resolve(ok);
+    };
+    const onReady = () => finish(true);
+    const onErr = () => finish(false);
+    const pollGen = setInterval(() => {
+      if (gen !== queueGeneration || activeView !== "foryou") {
+        finish(false);
+      }
+    }, 100);
+
+    vid.addEventListener("canplay", onReady, { once: true });
+    vid.addEventListener("loadeddata", onReady, { once: true });
+    vid.addEventListener("error", onErr, { once: true });
+  });
+}
+
+async function runPriorityQueue(targetIdx, gen) {
+  if (gen !== queueGeneration || activeView !== "foryou") return;
+  const ahead = getBufferAhead();
+
+  // 1. Cancel any unfinished downloads outside [targetIdx .. targetIdx + ahead]
+  feed.querySelectorAll(".video-card").forEach((otherCard) => {
+    const otherIdx = Number(otherCard.dataset.index);
+    if (otherIdx !== targetIdx) {
+      otherCard.querySelector("video")?.pause();
+    }
+    if (otherIdx < targetIdx || otherIdx > targetIdx + ahead) {
+      abortCardStream(otherCard);
+    }
+  });
+
+  // 2. Start the active video FIRST and wait until it is playable before buffering ahead
+  const activeCard = feed.children[targetIdx];
+  const activeVid = renderedCards[targetIdx];
+  if (!activeCard || !activeVid) return;
+
+  attachAndStreamCard(activeCard, activeVid, targetIdx, true);
+  const activeOk = await waitForCardReady(activeCard, gen);
+  if (!activeOk || gen !== queueGeneration || activeView !== "foryou") return;
+
+  // 3. Buffer the next `buffer_ahead` videos sequentially
+  for (let offset = 1; offset <= ahead; offset++) {
+    if (gen !== queueGeneration || activeView !== "foryou") return;
+    const nextIdx = targetIdx + offset;
+    const nextCard = feed.children[nextIdx];
+    const nextVid = renderedCards[nextIdx];
+    if (!nextCard || !nextVid) break;
+
+    attachAndStreamCard(nextCard, nextVid, nextIdx, false);
+    await waitForCardReady(nextCard, gen);
+  }
+}
+
+function schedulePriorityLoad(targetIdx) {
+  queueGeneration++;
+  const gen = queueGeneration;
+  clearTimeout(settleTimer);
+
+  const ahead = getBufferAhead();
+  // Immediately pause other cards and abort unfinished downloads outside the new window
+  feed.querySelectorAll(".video-card").forEach((otherCard) => {
+    const otherIdx = Number(otherCard.dataset.index);
+    if (otherIdx !== targetIdx) {
+      otherCard.querySelector("video")?.pause();
+    }
+    if (otherIdx < targetIdx || otherIdx > targetIdx + ahead) {
+      abortCardStream(otherCard);
+    }
+  });
+
+  // If the target card was already buffered earlier (e.g., scrolling back up), resume immediately
+  const activeCard = feed.children[targetIdx];
+  const activeVid = renderedCards[targetIdx];
+  if (activeCard && activeVid && activeCard.dataset.loaded === "1") {
+    attachAndStreamCard(activeCard, activeVid, targetIdx, true);
+    settleTimer = setTimeout(() => runPriorityQueue(targetIdx, gen), getScrollDelayMs());
+    return;
+  }
+
+  // Otherwise wait for hyper-scroll dwell delay so rapid scrolling only shows thumbnails
+  settleTimer = setTimeout(() => {
+    runPriorityQueue(targetIdx, gen);
+  }, getScrollDelayMs());
+}
 
 const fmt = (n) => {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(".0", "") + "M";
@@ -79,14 +289,11 @@ function switchView(viewName) {
   $("viewFollowing").hidden = viewName !== "following";
 
   if (viewName !== "foryou") {
-    feed.querySelectorAll("video").forEach((v) => v.pause());
+    queueGeneration++;
+    clearTimeout(settleTimer);
+    feed.querySelectorAll(".video-card").forEach((c) => abortCardStream(c));
   } else {
-    const activeCard = feed.children[currentIndex];
-    const vid = activeCard?.querySelector("video");
-    const shell = activeCard?.querySelector(".player-shell");
-    if (vid && !shell?.classList.contains("user-paused")) {
-      vid.play().catch(() => {});
-    }
+    schedulePriorityLoad(currentIndex);
   }
 
   if (viewName === "explore") renderExplore();
@@ -187,9 +394,14 @@ function nextShuffledVideo() {
 }
 
 function resetFeedStream(startWithVideo = null) {
+  queueGeneration++;
+  clearTimeout(settleTimer);
+  feed.querySelectorAll(".video-card").forEach((c) => abortCardStream(c));
+
   feed.innerHTML = "";
   renderedCards = [];
   shuffleBag = [];
+  completedCards.clear();
   currentIndex = 0;
 
   if (activeFeedFilter?.type === "creator") {
@@ -216,6 +428,7 @@ function resetFeedStream(startWithVideo = null) {
   appendBatch(4);
   feed.scrollTo({ top: 0 });
   observeVideos();
+  schedulePriorityLoad(0);
 }
 
 function appendBatch(count = 3) {
@@ -261,13 +474,27 @@ function buildCard(v, i) {
   card.className = "video-card";
   card.dataset.index = i;
   card.dataset.vid = v.id;
+  card.dataset.hd = "0";
+  card.dataset.attached = "0";
+  card.dataset.loaded = "0";
+  card.dataset.retries = "0";
+
   const liked = !!state.likes[v.id];
   const following = !!state.follows[v.creator];
   const initial = v.folder.slice(0, 2).toUpperCase();
 
   card.innerHTML = `
     <div class="player-shell">
-      <video src="${safeVideoUrl(v.id)}" poster="${v.thumb_url}" preload="none" loop playsinline ${muted ? "muted" : ""}></video>
+      <video poster="${v.thumb_url}" preload="none" loop playsinline ${muted ? "muted" : ""}></video>
+
+      <div class="buffer-overlay" aria-label="Buffering video">
+        <div class="buffer-spinner"></div>
+      </div>
+
+      <div class="error-overlay">
+        <span class="error-text">Video failed to load</span>
+        <button type="button" class="retry-btn">Retry</button>
+      </div>
 
       <div class="pause-overlay">
         <div class="pause-circle">
@@ -307,7 +534,7 @@ function buildCard(v, i) {
         <div class="icon">${icon("i-comment")}</div>
         <div class="count">${fmt(commentCount(v.id))}</div>
       </div>
-      <div class="rail-btn save-btn" title="Download video">
+      <div class="rail-btn save-btn" title="Download full video">
         <div class="icon">${icon("i-save")}</div>
         <div class="count">Save</div>
       </div>
@@ -335,7 +562,11 @@ function buildCard(v, i) {
       clickTimer = null;
       if (vid.paused) {
         shell.classList.remove("user-paused", "is-paused");
-        vid.play().catch(() => {});
+        if (card.dataset.attached !== "1" || !vid.getAttribute("src")) {
+          schedulePriorityLoad(i);
+        } else {
+          vid.play().catch(() => {});
+        }
       } else {
         shell.classList.add("user-paused", "is-paused");
         vid.pause();
@@ -343,8 +574,79 @@ function buildCard(v, i) {
     }, 220);
   });
 
-  vid.addEventListener("play", () => shell.classList.remove("is-paused"));
-  vid.addEventListener("pause", () => shell.classList.add("is-paused"));
+  // Buffering wheel & stall recovery lifecycle
+  vid.addEventListener("loadstart", () => {
+    if (i === currentIndex) setBufferingUI(card, true);
+  });
+
+  vid.addEventListener("waiting", () => {
+    if (i === currentIndex && !vid.paused) {
+      setBufferingUI(card, true);
+      armStallWatchdog(card, vid, v, true);
+    }
+  });
+
+  vid.addEventListener("stalled", () => {
+    if (i === currentIndex && card.dataset.loaded !== "1") {
+      setBufferingUI(card, true);
+      armStallWatchdog(card, vid, v, true);
+    }
+  });
+
+  vid.addEventListener("canplay", () => {
+    clearStallTimer(vid);
+    card.dataset.loaded = "1";
+    completedCards.add(i);
+    setBufferingUI(card, false);
+    setErrorUI(card, false);
+  });
+
+  vid.addEventListener("playing", () => {
+    clearStallTimer(vid);
+    card.dataset.loaded = "1";
+    shell.classList.remove("is-paused");
+    setBufferingUI(card, false);
+    setErrorUI(card, false);
+  });
+
+  vid.addEventListener("pause", () => {
+    shell.classList.add("is-paused");
+    setBufferingUI(card, false);
+  });
+
+  vid.addEventListener("error", () => {
+    clearStallTimer(vid);
+    if (!vid.getAttribute("src")) return; // Ignore intentional abort-on-skip clears
+    const retries = Number(card.dataset.retries || "0");
+    if (retries < MAX_RETRIES) {
+      const nextRetry = retries + 1;
+      card.dataset.retries = String(nextRetry);
+      setBufferingUI(card, true);
+      setTimeout(() => {
+        if (card.dataset.attached === "1") {
+          vid.src = cardTargetUrl(card, v, nextRetry);
+          vid.load();
+          if (i === currentIndex && !shell.classList.contains("user-paused")) {
+            vid.play().catch(() => {});
+          }
+        }
+      }, 600);
+    } else {
+      card.dataset.loaded = "0";
+      setBufferingUI(card, false);
+      setErrorUI(card, true, "Playback error");
+    }
+  });
+
+  // Manual Retry button when a video hits max retries
+  card.querySelector(".retry-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    card.dataset.retries = "0";
+    card.dataset.attached = "0";
+    card.dataset.loaded = "0";
+    setErrorUI(card, false);
+    schedulePriorityLoad(i);
+  });
 
   // Double-click to like
   vid.addEventListener("dblclick", (e) => {
@@ -389,16 +691,29 @@ function buildCard(v, i) {
   // Optional SD (720p proxy) <-> HD (original file) toggle when proxy exists
   const qualityBtn = card.querySelector(".quality-pill");
   if (qualityBtn) {
-    let isHd = false;
     qualityBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      isHd = !isHd;
-      const t = vid.currentTime;
+      const isHd = card.dataset.hd !== "1";
+      card.dataset.hd = isHd ? "1" : "0";
+      card.dataset.attached = "0";
+      card.dataset.loaded = "0";
+      card.dataset.retries = "0";
+
+      const t = vid.currentTime || 0;
       const wasPlaying = !vid.paused;
       qualityBtn.textContent = isHd ? "HD" : "SD";
       qualityBtn.classList.toggle("hd-active", isHd);
-      vid.src = isHd ? safeHdVideoUrl(v.id) : safeVideoUrl(v.id);
-      vid.currentTime = t;
+
+      setBufferingUI(card, true);
+      vid.src = cardTargetUrl(card, v, 0);
+      card.dataset.attached = "1";
+      vid.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (t > 0 && isFinite(vid.duration)) vid.currentTime = Math.min(t, vid.duration);
+        },
+        { once: true }
+      );
       if (wasPlaying) vid.play().catch(() => {});
       toast(isHd ? "Switched to Original HD" : "Switched to 720p Low-Bandwidth Proxy");
     });
@@ -424,7 +739,7 @@ function buildCard(v, i) {
   // Comments
   card.querySelector(".comment-btn").addEventListener("click", () => openComments(v));
 
-  // Save -> Direct Download
+  // Save -> Direct Full Download (no Range header -> 200 OK full file)
   card.querySelector(".save-btn").addEventListener("click", () => {
     const a = document.createElement("a");
     a.href = v.has_proxy ? safeHdVideoUrl(v.id) : safeVideoUrl(v.id);
@@ -500,32 +815,17 @@ function observeVideos() {
       entries.forEach((en) => {
         const card = en.target;
         const vid = card.querySelector("video");
-        const shell = card.querySelector(".player-shell");
 
         if (en.isIntersecting && en.intersectionRatio > 0.6) {
           currentIndex = Number(card.dataset.index);
-
-          feed.querySelectorAll(".video-card").forEach((otherCard) => {
-            const otherIdx = Number(otherCard.dataset.index);
-            const otherVid = otherCard.querySelector("video");
-            if (otherCard !== card) {
-              otherVid.pause();
-            }
-            if (Math.abs(otherIdx - currentIndex) <= 2) {
-              if (otherVid.preload === "none") otherVid.preload = "metadata";
-            }
-          });
-
-          if (activeView === "foryou" && !shell.classList.contains("user-paused")) {
-            vid.preload = "auto";
-            vid.play().catch(() => {});
-          }
+          schedulePriorityLoad(currentIndex);
 
           if (currentIndex >= renderedCards.length - 2) {
             appendBatch(3);
           }
         } else {
           vid.pause();
+          setBufferingUI(card, false);
         }
       });
     },
