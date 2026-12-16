@@ -2,27 +2,83 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>rusTok 🦀</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div class="layout">
+    <div class="layout" id="appLayout">
 
-        <!-- Left sidebar matching TikTok layout -->
-        <aside class="sidebar">
-            <div class="logo"><svg class="ic"><use href="icons.svg#i-crab" /></svg> <span>rus<strong>Tok</strong></span></div>
-            <nav>
-                <div class="nav-item active" data-nav="foryou"><svg class="ic"><use href="icons.svg#i-foryou" /></svg>For You</div>
-                <div class="nav-item dummy"><svg class="ic"><use href="icons.svg#i-shop" /></svg>Shop</div>
-                <div class="nav-item" data-nav="explore"><svg class="ic"><use href="icons.svg#i-explore" /></svg>Explore</div>
-                <div class="nav-item" data-nav="following"><svg class="ic"><use href="icons.svg#i-following" /></svg>Following</div>
-                <div class="nav-item dummy"><svg class="ic"><use href="icons.svg#i-live" /></svg>LIVE</div>
+        <!-- Collapsible Desktop Left Sidebar -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-top-row">
+                <div class="logo" id="logoHome" title="For You">
+                    <svg class="ic"><use href="icons.svg#i-crab" /></svg>
+                    <span class="nav-label">rus<strong>Tok</strong></span>
+                </div>
+                <button class="collapse-btn" id="collapseSidebarBtn" title="Collapse / Expand Sidebar" aria-label="Toggle Sidebar">
+                    <svg class="ic"><use href="icons.svg#i-sidebar" /></svg>
+                </button>
+            </div>
+
+            <!-- Search Pill (collapses into circular icon button) -->
+            <div class="sidebar-search" id="sidebarSearchBox">
+                <button type="button" class="search-icon-btn" id="searchIconBtn" title="Search videos">
+                    <svg class="ic"><use href="icons.svg#i-search" /></svg>
+                </button>
+                <input type="text" id="sidebarSearchInput" placeholder="Search" autocomplete="off">
+                <button type="button" class="search-clear-btn" id="searchClearBtn" hidden>✕</button>
+            </div>
+
+            <!-- 5 Primary Nav Items + More (...) -->
+            <nav class="primary-nav">
+                <div class="nav-item active" data-nav="foryou" title="For You">
+                    <svg class="ic"><use href="icons.svg#i-foryou" /></svg>
+                    <span class="nav-label">For You</span>
+                </div>
+                <div class="nav-item" data-nav="likes" title="Likes">
+                    <svg class="ic"><use href="icons.svg#i-heart" /></svg>
+                    <span class="nav-label">Likes</span>
+                </div>
+                <div class="nav-item" data-nav="explore" title="Explore">
+                    <svg class="ic"><use href="icons.svg#i-explore" /></svg>
+                    <span class="nav-label">Explore</span>
+                </div>
+                <div class="nav-item" data-nav="following" title="Following">
+                    <svg class="ic"><use href="icons.svg#i-following" /></svg>
+                    <span class="nav-label">Following</span>
+                </div>
+                <div class="nav-item" data-nav="profile" title="Profile">
+                    <svg class="ic"><use href="icons.svg#i-user" /></svg>
+                    <span class="nav-label">Profile</span>
+                </div>
+
+                <!-- More (...) Menu Trigger -->
+                <div class="more-wrap">
+                    <div class="nav-item" id="moreMenuBtn" title="More">
+                        <svg class="ic"><use href="icons.svg#i-more" /></svg>
+                        <span class="nav-label">More</span>
+                    </div>
+                    <div class="more-popover" id="morePopover" hidden>
+                        <button type="button" class="more-item" id="openStudioFromMore">
+                            <svg class="ic"><use href="icons.svg#i-upload" /></svg>
+                            <span>Upload / Rust Studio</span>
+                        </button>
+                        <button type="button" class="more-item" id="openInfoFromMore">
+                            <svg class="ic"><use href="icons.svg#i-crab" /></svg>
+                            <span>rusTok Info</span>
+                        </button>
+                    </div>
+                </div>
             </nav>
 
-            <div class="login-btn" id="loginBtn"><svg class="ic"><use href="icons.svg#i-user" /></svg><span id="loginLabel">Log in</span></div>
+            <!-- Log in / Active Account Button -->
+            <div class="login-btn" id="loginBtn" title="Log in / Register">
+                <svg class="ic"><use href="icons.svg#i-user" /></svg>
+                <span class="nav-label" id="loginLabel">Log in</span>
+            </div>
 
-            <!-- Company & footer links directly under Log in -->
+            <!-- Footer Links -->
             <div class="sidebar-footer">
                 <div class="footer-divider"></div>
                 <div class="footer-group">
@@ -35,19 +91,40 @@
             </div>
         </aside>
 
-        <!-- Main content area -->
+        <!-- Main Content Area -->
         <main class="main-stage">
 
             <!-- 1. For You Infinite Feed -->
             <section class="feed-wrap" id="viewForyou">
+
+                <!-- Mobile Floating Top Overlay (More ... | Following / For You | Search) -->
+                <div class="mobile-top-bar" id="mobileTopBar">
+                    <button type="button" class="mobile-top-icon" id="mobileMoreBtn" aria-label="More / Rust Studio">
+                        <svg class="ic"><use href="icons.svg#i-more" /></svg>
+                    </button>
+                    <div class="mobile-top-tabs">
+                        <button type="button" class="mobile-tab" id="mobileTabFollowing">Following</button>
+                        <button type="button" class="mobile-tab active" id="mobileTabForyou">For You</button>
+                    </div>
+                    <button type="button" class="mobile-top-icon" id="mobileSearchBtn" aria-label="Search">
+                        <svg class="ic"><use href="icons.svg#i-search" /></svg>
+                    </button>
+                </div>
+
+                <!-- Mobile Search Overlay Bar -->
+                <div class="mobile-search-bar" id="mobileSearchBar" hidden>
+                    <input type="text" id="mobileSearchInput" placeholder="Search videos or @folder..." autocomplete="off">
+                    <button type="button" id="closeMobileSearch">Done</button>
+                </div>
+
                 <div class="feed-filter-banner" id="feedFilterBanner" hidden>
                     <span id="feedFilterLabel">Showing @folder</span>
-                    <button id="clearFeedFilter">Show All Shuffle</button>
+                    <button id="clearFeedFilter">Show All</button>
                 </div>
 
                 <div class="feed" id="feed"></div>
 
-                <!-- TikTok-style floating Up / Down navigation buttons on the right -->
+                <!-- Desktop Floating Up / Down Arrows -->
                 <div class="nav-arrows" id="navArrows">
                     <button class="arrow-btn" id="prevVideoBtn" title="Previous video (Up / K)" aria-label="Previous video">
                         <svg class="ic" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"></polyline></svg>
@@ -59,11 +136,25 @@
 
                 <div class="empty" id="emptyMsg" hidden>
                     <h2>No videos 😢</h2>
-                    <p>Drop mp4/webm/mov files into your configured folders in <code>folders.json</code></p>
+                    <p>Drop mp4/webm/mov files into your configured folders or open <strong>More → Rust Studio</strong></p>
                 </div>
             </section>
 
-            <!-- 2. Explore Grid View -->
+            <!-- 2. Likes Grid View (Replaces Shop) -->
+            <section class="explore-wrap" id="viewLikes" hidden>
+                <div class="following-header">
+                    <div>
+                        <h2>Liked Videos</h2>
+                        <p id="likesSubtitle">Videos liked by your account</p>
+                    </div>
+                    <button class="primary-btn" id="watchLikedBtn">Play Liked Feed</button>
+                </div>
+                <div class="explore-scroll">
+                    <div class="explore-grid" id="likesGrid"></div>
+                </div>
+            </section>
+
+            <!-- 3. Explore Grid View -->
             <section class="explore-wrap" id="viewExplore" hidden>
                 <div class="explore-cats" id="exploreCats"></div>
                 <div class="explore-scroll">
@@ -72,7 +163,7 @@
                 </div>
             </section>
 
-            <!-- 3. Following (Folders as Users) View -->
+            <!-- 4. Following (Folders as Users) View -->
             <section class="following-wrap" id="viewFollowing" hidden>
                 <div class="following-header">
                     <div>
@@ -84,9 +175,66 @@
                 <div class="following-grid" id="followingGrid"></div>
             </section>
 
+            <!-- 5. Profile View -->
+            <section class="profile-wrap" id="viewProfile" hidden>
+                <div class="profile-header-card">
+                    <div class="profile-avatar-lg" id="profileAvatarLg">GU</div>
+                    <div class="profile-meta">
+                        <div class="profile-handle-row">
+                            <h2 id="profileHandle">@guest</h2>
+                            <span class="profile-badge" id="profileAuthBadge">Guest Session</span>
+                        </div>
+                        <div class="profile-stats-row">
+                            <div><strong id="statFollowing">0</strong> <span>Following</span></div>
+                            <div><strong id="statLikes">0</strong> <span>Likes</span></div>
+                            <div><strong id="statComments">0</strong> <span>Comments</span></div>
+                        </div>
+                        <div class="profile-actions">
+                            <button type="button" class="primary-btn" id="profileAuthBtn">Log in / Create Account</button>
+                            <button type="button" class="btn-secondary" id="profileLogoutBtn" hidden>Log out</button>
+                            <button type="button" class="btn-secondary" id="profileStudioBtn">Rust Studio</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="profile-tabs">
+                    <button type="button" class="cat-pill active" data-ptab="liked">Liked Videos</button>
+                    <button type="button" class="cat-pill" data-ptab="following">Following Channels</button>
+                </div>
+
+                <div class="explore-scroll">
+                    <div class="explore-grid" id="profileLikedGrid"></div>
+                    <div class="following-grid" id="profileFollowingGrid" hidden></div>
+                </div>
+            </section>
+
         </main>
 
-        <!-- Comments drawer -->
+        <!-- Mobile Bottom 5-Tab Bar -->
+        <nav class="mobile-bottom-nav" id="mobileBottomNav">
+            <button type="button" class="m-nav-item active" data-nav="foryou">
+                <svg class="ic"><use href="icons.svg#i-foryou" /></svg>
+                <span>For You</span>
+            </button>
+            <button type="button" class="m-nav-item" data-nav="likes">
+                <svg class="ic"><use href="icons.svg#i-heart" /></svg>
+                <span>Likes</span>
+            </button>
+            <button type="button" class="m-nav-item" data-nav="explore">
+                <svg class="ic"><use href="icons.svg#i-explore" /></svg>
+                <span>Explore</span>
+            </button>
+            <button type="button" class="m-nav-item" data-nav="following">
+                <svg class="ic"><use href="icons.svg#i-following" /></svg>
+                <span>Following</span>
+            </button>
+            <button type="button" class="m-nav-item" data-nav="profile">
+                <svg class="ic"><use href="icons.svg#i-user" /></svg>
+                <span>Profile</span>
+            </button>
+        </nav>
+
+        <!-- Comments Drawer (Desktop Right Panel / Mobile Bottom Sheet) -->
         <aside class="comments" id="commentsPanel" hidden>
             <div class="comments-head">
                 <span id="commentsCount">0 comments</span>
@@ -100,17 +248,105 @@
         </aside>
     </div>
 
-    <!-- Username Login Modal -->
+    <!-- Account Login / Create User Modal -->
     <div class="modal" id="loginModal" hidden>
         <div class="modal-box">
             <div class="comments-head">
-                <span>Log in to rusTok</span>
+                <span>rusTok Account</span>
                 <button class="close-btn" id="closeLogin">✕</button>
             </div>
             <div class="login-body">
-                <p class="login-hint">Enter a username to save your likes, follows, and comments. Use the same name in any browser to load your profile.</p>
-                <input type="text" id="usernameInput" placeholder="Username (e.g. shiftle)" maxlength="24" autocomplete="off">
-                <button id="saveUsernameBtn">Continue</button>
+                <div class="auth-mode-tabs">
+                    <button type="button" class="auth-tab active" id="tabLoginMode">Log in</button>
+                    <button type="button" class="auth-tab" id="tabRegisterMode">Create Account</button>
+                </div>
+                <p class="login-hint" id="authHint">Sign in with your username and password to sync your likes, follows, and comments across devices.</p>
+                <input type="text" id="usernameInput" placeholder="Username (e.g. shiftle)" maxlength="32" autocomplete="username">
+                <input type="password" id="passwordInput" placeholder="Password" maxlength="128" autocomplete="current-password">
+                <div class="auth-error" id="authError" hidden></div>
+                <button type="button" id="submitAuthBtn">Log in</button>
+                <button type="button" class="btn-secondary" id="logoutModalBtn" hidden>Sign out (use @guest)</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Rust Studio Admin Portal Modal (Password + AES-GCM Encrypted API) -->
+    <div class="modal" id="studioModal" hidden>
+        <div class="modal-box studio-modal-box">
+            <div class="comments-head">
+                <span>🦀 Rust Studio — Encrypted Admin Portal</span>
+                <button class="close-btn" id="closeStudio">✕</button>
+            </div>
+
+            <!-- Step 1: Unlock / Initialize Admin Password -->
+            <div class="login-body" id="studioLockView">
+                <div class="studio-security-pill">
+                    <svg class="ic"><use href="icons.svg#i-lock" /></svg>
+                    <span>Argon2id + AES-256-GCM Session Encryption</span>
+                </div>
+                <p class="login-hint" id="studioLockHint">Enter your Rust Studio admin password to manage folders, upload videos, and refresh the library.</p>
+                <input type="password" id="studioPasswordInput" placeholder="Admin password" autocomplete="off">
+                <div class="auth-error" id="studioError" hidden></div>
+                <button type="button" id="unlockStudioBtn">Unlock Rust Studio</button>
+            </div>
+
+            <!-- Step 2: Unlocked Admin Workspace -->
+            <div class="studio-body" id="studioWorkspace" hidden>
+                <div class="studio-toolbar">
+                    <span class="studio-status-text" id="studioStatsLine">0 videos indexed</span>
+                    <button type="button" class="primary-btn" id="studioRescanBtn">
+                        <svg class="ic"><use href="icons.svg#i-refresh" /></svg> Refresh Videos
+                    </button>
+                </div>
+
+                <!-- Upload Videos to Selected Path -->
+                <div class="studio-card">
+                    <h3>Upload Videos</h3>
+                    <div class="studio-row">
+                        <label>Target Folder Path</label>
+                        <select id="studioUploadFolder"></select>
+                    </div>
+                    <div class="studio-row">
+                        <label>Optional Creator Subfolder (e.g. <code>teto</code> or <code>memes</code>)</label>
+                        <input type="text" id="studioUploadSubfolder" placeholder="Leave blank for root of selected path">
+                    </div>
+                    <input type="file" id="studioFileInput" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v" multiple>
+                    <button type="button" class="primary-btn" id="studioUploadBtn">Upload Selected Videos</button>
+                    <div class="studio-upload-status" id="studioUploadStatus"></div>
+                </div>
+
+                <!-- Edit folders.json Paths & Streaming Config -->
+                <div class="studio-card">
+                    <h3>Edit <code>folders.json</code> Paths &amp; Settings</h3>
+                    <label>Video Folder Paths (one per line)</label>
+                    <textarea id="studioFoldersText" rows="4" spellcheck="false"></textarea>
+
+                    <div class="studio-grid-2">
+                        <div>
+                            <label>Max Bandwidth (Mbps, 0 = unlimited)</label>
+                            <input type="number" id="studioMaxMbps" min="0" max="10000">
+                        </div>
+                        <div>
+                            <label>720p Proxy Threshold (MB)</label>
+                            <input type="number" id="studioProxyMb" min="0" max="2000">
+                        </div>
+                        <div>
+                            <label>Buffer Ahead (videos)</label>
+                            <input type="number" id="studioBufferAhead" min="0" max="5">
+                        </div>
+                        <div>
+                            <label>Scroll Dwell Delay (ms)</label>
+                            <input type="number" id="studioScrollDelay" min="0" max="3000">
+                        </div>
+                    </div>
+
+                    <div class="studio-row">
+                        <label>Change Admin Password (leave blank to keep current)</label>
+                        <input type="password" id="studioNewPassword" placeholder="New admin password (optional)">
+                    </div>
+
+                    <button type="button" class="primary-btn" id="studioSaveConfigBtn">Save &amp; Rescan Library</button>
+                </div>
             </div>
         </div>
     </div>

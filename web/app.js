@@ -1,7 +1,7 @@
 const $ = (id) => document.getElementById(id);
 const feed = $("feed");
 
-let state = null;           // {user, views, likes, follows, comments, creators, buffer_ahead, scroll_delay_ms}
+let state = null;           // {user, authenticated, views, likes, follows, comments, creators, buffer_ahead, scroll_delay_ms}
 let allVideos = [];         // Raw list from /api/videos
 let activePool = [];        // Filtered list currently feeding the infinite loop
 let shuffleBag = [];        // No-repeat shuffle queue
@@ -9,15 +9,20 @@ let renderedCards = [];     // Video objects currently rendered in #feed
 let currentIndex = 0;
 let muted = true;
 let currentPanelVideo = null;
-let currentUser = localStorage.getItem("rusktok_user") || "";
 let activeView = "foryou";
-let activeFeedFilter = null; // null | { type: "creator", value: "@meme" } | { type: "following" }
+let activeFeedFilter = null; // null | { type: "creator", value: "@meme" } | { type: "following" } | { type: "likes" } | { type: "search", value: "..." }
 let exploreCategory = "All";
+let searchQuery = "";
+let authMode = "login";      // "login" | "register"
+
+// Rust Studio Encrypted Session State
+let studioToken = sessionStorage.getItem("rustok_studio_token") || "";
+let studioAesKey = null;     // CryptoKey (AES-GCM 256)
 
 // ---------- Streaming Queue, Dwell Timer, Stall Watchdog & Abort-on-Skip ----------
 const MAX_RETRIES = 2;
 const STALL_TIMEOUT_MS = 8500;
-const completedCards = new Set(); // card indices whose video reached canplaythrough/ended
+const completedCards = new Set();
 let settleTimer = null;
 let queueGeneration = 0;
 
@@ -95,7 +100,6 @@ function abortCardStream(card) {
   if (!vid) return;
   clearStallTimer(vid);
   vid.pause();
-  // Only drop unfinished streams; keep already-buffered videos intact so scrolling back up is instant
   if (card.dataset.loaded !== "1" && vid.getAttribute("src")) {
     vid.removeAttribute("src");
     vid.load();
@@ -167,7 +171,6 @@ async function runPriorityQueue(targetIdx, gen) {
   if (gen !== queueGeneration || activeView !== "foryou") return;
   const ahead = getBufferAhead();
 
-  // 1. Cancel any unfinished downloads outside [targetIdx .. targetIdx + ahead]
   feed.querySelectorAll(".video-card").forEach((otherCard) => {
     const otherIdx = Number(otherCard.dataset.index);
     if (otherIdx !== targetIdx) {
@@ -178,7 +181,6 @@ async function runPriorityQueue(targetIdx, gen) {
     }
   });
 
-  // 2. Start the active video FIRST and wait until it is playable before buffering ahead
   const activeCard = feed.children[targetIdx];
   const activeVid = renderedCards[targetIdx];
   if (!activeCard || !activeVid) return;
@@ -187,7 +189,6 @@ async function runPriorityQueue(targetIdx, gen) {
   const activeOk = await waitForCardReady(activeCard, gen);
   if (!activeOk || gen !== queueGeneration || activeView !== "foryou") return;
 
-  // 3. Buffer the next `buffer_ahead` videos sequentially
   for (let offset = 1; offset <= ahead; offset++) {
     if (gen !== queueGeneration || activeView !== "foryou") return;
     const nextIdx = targetIdx + offset;
@@ -206,7 +207,6 @@ function schedulePriorityLoad(targetIdx) {
   clearTimeout(settleTimer);
 
   const ahead = getBufferAhead();
-  // Immediately pause other cards and abort unfinished downloads outside the new window
   feed.querySelectorAll(".video-card").forEach((otherCard) => {
     const otherIdx = Number(otherCard.dataset.index);
     if (otherIdx !== targetIdx) {
@@ -217,7 +217,6 @@ function schedulePriorityLoad(targetIdx) {
     }
   });
 
-  // If the target card was already buffered earlier (e.g., scrolling back up), resume immediately
   const activeCard = feed.children[targetIdx];
   const activeVid = renderedCards[targetIdx];
   if (activeCard && activeVid && activeCard.dataset.loaded === "1") {
@@ -226,7 +225,6 @@ function schedulePriorityLoad(targetIdx) {
     return;
   }
 
-  // Otherwise wait for hyper-scroll dwell delay so rapid scrolling only shows thumbnails
   settleTimer = setTimeout(() => {
     runPriorityQueue(targetIdx, gen);
   }, getScrollDelayMs());
@@ -253,16 +251,8 @@ const timeAgo = (secs) => {
   return Math.floor(d / 86400) + "d ago";
 };
 
-const apiFetch = (url, opts = {}) => {
-  opts.headers = {
-    ...(opts.headers || {}),
-    "X-User": currentUser || "guest",
-  };
-  return fetch(url, opts);
-};
-
 const post = async (url, body) => {
-  await apiFetch(url, {
+  await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -274,19 +264,93 @@ function toast(msg) {
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(t._h);
-  t._h = setTimeout(() => (t.hidden = true), 1800);
+  t._h = setTimeout(() => (t.hidden = true), 2000);
 }
 
-// ---------- Navigation & Views ----------
+// ---------- Collapsible Sidebar & More (...) Menu ----------
+const layoutEl = $("appLayout");
+if (localStorage.getItem("rustok_sidebar_collapsed") === "1") {
+  layoutEl?.classList.add("sidebar-collapsed");
+}
+
+$("collapseSidebarBtn")?.addEventListener("click", () => {
+  const collapsed = layoutEl.classList.toggle("sidebar-collapsed");
+  localStorage.setItem("rustok_sidebar_collapsed", collapsed ? "1" : "0");
+});
+
+$("searchIconBtn")?.addEventListener("click", () => {
+  if (layoutEl.classList.contains("sidebar-collapsed")) {
+    layoutEl.classList.remove("sidebar-collapsed");
+    localStorage.setItem("rustok_sidebar_collapsed", "0");
+  }
+  $("sidebarSearchInput")?.focus();
+});
+
+$("moreMenuBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("morePopover").hidden = !$("morePopover").hidden;
+});
+
+document.addEventListener("click", (e) => {
+  const pop = $("morePopover");
+  if (pop && !pop.hidden && !e.target.closest(".more-wrap")) {
+    pop.hidden = true;
+  }
+});
+
+$("openStudioFromMore")?.addEventListener("click", () => {
+  $("morePopover").hidden = true;
+  openRustStudio();
+});
+
+$("openInfoFromMore")?.addEventListener("click", () => {
+  $("morePopover").hidden = true;
+  $("infoModal").hidden = false;
+});
+
+$("mobileMoreBtn")?.addEventListener("click", () => openRustStudio());
+
+// ---------- Search (Desktop Pill & Mobile Search Overlay) ----------
+function applySearchFilter(raw) {
+  searchQuery = raw.trim().toLowerCase();
+  $("searchClearBtn").hidden = !searchQuery;
+  if ($("sidebarSearchInput").value !== raw) $("sidebarSearchInput").value = raw;
+  if ($("mobileSearchInput").value !== raw) $("mobileSearchInput").value = raw;
+
+  if (searchQuery) {
+    activeFeedFilter = { type: "search", value: searchQuery };
+    switchView("foryou");
+    resetFeedStream();
+  } else if (activeFeedFilter?.type === "search") {
+    activeFeedFilter = null;
+    resetFeedStream();
+  }
+}
+
+$("sidebarSearchInput")?.addEventListener("input", (e) => applySearchFilter(e.target.value));
+$("searchClearBtn")?.addEventListener("click", () => applySearchFilter(""));
+
+$("mobileSearchBtn")?.addEventListener("click", () => {
+  $("mobileSearchBar").hidden = false;
+  $("mobileSearchInput").focus();
+});
+$("closeMobileSearch")?.addEventListener("click", () => {
+  $("mobileSearchBar").hidden = true;
+});
+$("mobileSearchInput")?.addEventListener("input", (e) => applySearchFilter(e.target.value));
+
+// ---------- Navigation & Views (5 Primary Tabs) ----------
 function switchView(viewName) {
   activeView = viewName;
-  document.querySelectorAll(".nav-item[data-nav]").forEach((el) => {
+  document.querySelectorAll("[data-nav]").forEach((el) => {
     el.classList.toggle("active", el.dataset.nav === viewName);
   });
 
   $("viewForyou").hidden = viewName !== "foryou";
+  $("viewLikes").hidden = viewName !== "likes";
   $("viewExplore").hidden = viewName !== "explore";
   $("viewFollowing").hidden = viewName !== "following";
+  $("viewProfile").hidden = viewName !== "profile";
 
   if (viewName !== "foryou") {
     queueGeneration++;
@@ -296,66 +360,365 @@ function switchView(viewName) {
     schedulePriorityLoad(currentIndex);
   }
 
+  if (viewName === "likes") renderLikes();
   if (viewName === "explore") renderExplore();
   if (viewName === "following") renderFollowing();
+  if (viewName === "profile") renderProfile();
 }
 
-document.querySelectorAll(".nav-item[data-nav]").forEach((el) => {
+document.querySelectorAll("[data-nav]").forEach((el) => {
   el.addEventListener("click", () => switchView(el.dataset.nav));
 });
 
-// ---------- Username Login ----------
+$("logoHome")?.addEventListener("click", () => {
+  activeFeedFilter = null;
+  switchView("foryou");
+  resetFeedStream();
+});
+
+// Mobile Top Tabs: Following | For You
+$("mobileTabFollowing")?.addEventListener("click", () => {
+  $("mobileTabFollowing").classList.add("active");
+  $("mobileTabForyou").classList.remove("active");
+  activeFeedFilter = { type: "following" };
+  switchView("foryou");
+  resetFeedStream();
+});
+
+$("mobileTabForyou")?.addEventListener("click", () => {
+  $("mobileTabForyou").classList.add("active");
+  $("mobileTabFollowing").classList.remove("active");
+  activeFeedFilter = null;
+  switchView("foryou");
+  resetFeedStream();
+});
+
+// ---------- User Account Auth (Login / Register / Logout) ----------
 function updateLoginUI() {
   const btn = $("loginBtn");
   const label = $("loginLabel");
-  if (!btn || !label) return;
-  if (currentUser) {
-    label.textContent = `@${currentUser}`;
-    btn.classList.add("logged-in");
-  } else {
-    label.textContent = "Log in";
-    btn.classList.remove("logged-in");
+  const user = state?.user || "guest";
+  const authed = !!state?.authenticated;
+
+  if (btn && label) {
+    if (authed) {
+      label.textContent = `@${user}`;
+      btn.classList.add("logged-in");
+    } else {
+      label.textContent = "Log in";
+      btn.classList.remove("logged-in");
+    }
   }
 }
 
-$("loginBtn")?.addEventListener("click", () => {
-  $("usernameInput").value = currentUser;
+function setAuthMode(mode) {
+  authMode = mode;
+  $("tabLoginMode").classList.toggle("active", mode === "login");
+  $("tabRegisterMode").classList.toggle("active", mode === "register");
+  $("submitAuthBtn").textContent = mode === "login" ? "Log in" : "Create Account";
+  $("authHint").textContent =
+    mode === "login"
+      ? "Sign in with your username and password to load your likes, follows, and comments."
+      : "Create a rusTok account with a username and password (min 4 characters).";
+  $("authError").hidden = true;
+}
+
+function openAuthModal(defaultMode = "login") {
+  setAuthMode(defaultMode);
+  $("usernameInput").value = state?.authenticated ? state.user : "";
+  $("passwordInput").value = "";
+  $("logoutModalBtn").hidden = !state?.authenticated;
   $("loginModal").hidden = false;
   $("usernameInput").focus();
-});
+}
 
+$("loginBtn")?.addEventListener("click", () => openAuthModal("login"));
+$("profileAuthBtn")?.addEventListener("click", () => openAuthModal("login"));
 $("closeLogin")?.addEventListener("click", () => ($("loginModal").hidden = true));
 $("loginModal")?.addEventListener("click", (e) => {
   if (e.target.id === "loginModal") $("loginModal").hidden = true;
 });
 
-async function applyUsername() {
-  const clean = $("usernameInput")
-    .value.trim()
-    .replace(/^@+/, "")
-    .replace(/[^a-zA-Z0-9_-]/g, "")
-    .toLowerCase();
+$("tabLoginMode")?.addEventListener("click", () => setAuthMode("login"));
+$("tabRegisterMode")?.addEventListener("click", () => setAuthMode("register"));
 
-  currentUser = clean;
-  if (clean) {
-    localStorage.setItem("rusktok_user", clean);
-    toast(`Signed in as @${clean}`);
-  } else {
-    localStorage.removeItem("rusktok_user");
-    toast("Signed out (using @guest)");
+async function submitAuth() {
+  const username = $("usernameInput").value.trim();
+  const password = $("passwordInput").value;
+  const errEl = $("authError");
+  errEl.hidden = true;
+
+  if (!username || !password) {
+    errEl.textContent = "Enter both a username and password.";
+    errEl.hidden = false;
+    return;
   }
 
-  updateLoginUI();
+  const endpoint = authMode === "register" ? "/api/register" : "/api/login";
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = await resp.json().catch(() => ({ ok: false, message: "Request failed" }));
+
+  if (!resp.ok || !data.ok) {
+    errEl.textContent = data.message || "Authentication failed.";
+    errEl.hidden = false;
+    return;
+  }
+
   $("loginModal").hidden = true;
+  toast(data.message);
   await load();
-  if (!$("commentsPanel").hidden && currentPanelVideo) {
-    renderComments();
-  }
+  if (!$("commentsPanel").hidden && currentPanelVideo) renderComments();
 }
 
-$("saveUsernameBtn")?.addEventListener("click", applyUsername);
-$("usernameInput")?.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") applyUsername();
+async function logoutUser() {
+  await fetch("/api/logout", { method: "POST" });
+  $("loginModal").hidden = true;
+  toast("Signed out (using @guest)");
+  await load();
+  if (!$("commentsPanel").hidden && currentPanelVideo) renderComments();
+}
+
+$("submitAuthBtn")?.addEventListener("click", submitAuth);
+$("logoutModalBtn")?.addEventListener("click", logoutUser);
+$("profileLogoutBtn")?.addEventListener("click", logoutUser);
+$("passwordInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitAuth();
+});
+
+// ---------- Rust Studio (Encrypted Admin Portal) ----------
+const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const bytesToB64 = (bytes) => {
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin);
+};
+
+async function importStudioKey(keyB64) {
+  const raw = b64ToBytes(keyB64);
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function studioEncrypt(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(JSON.stringify(obj));
+  const cipherBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, studioAesKey, encoded);
+  return {
+    iv: bytesToB64(iv),
+    ct: bytesToB64(new Uint8Array(cipherBuf)),
+  };
+}
+
+async function studioDecrypt(env) {
+  const iv = b64ToBytes(env.iv);
+  const ct = b64ToBytes(env.ct);
+  const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, studioAesKey, ct);
+  return JSON.parse(new TextDecoder().decode(plainBuf));
+}
+
+async function openRustStudio() {
+  $("studioModal").hidden = false;
+  $("studioError").hidden = true;
+
+  const savedKeyB64 = sessionStorage.getItem("rustok_studio_key");
+  if (studioToken && savedKeyB64 && window.crypto?.subtle) {
+    try {
+      studioAesKey = await importStudioKey(savedKeyB64);
+      const ok = await loadStudioWorkspace();
+      if (ok) return;
+    } catch {
+      // Fall through to password lock screen
+    }
+  }
+
+  $("studioWorkspace").hidden = true;
+  $("studioLockView").hidden = false;
+  const st = await fetch("/api/studio/status").then((r) => r.json()).catch(() => ({ has_password: true }));
+  if (!st.has_password) {
+    $("studioLockHint").textContent =
+      "No admin password set yet. Enter a new password (min 4 chars) to initialize Rust Studio.";
+    $("unlockStudioBtn").textContent = "Create Password & Unlock";
+    $("studioModal").dataset.setup = "1";
+  } else {
+    $("studioLockHint").textContent =
+      "Enter your Rust Studio admin password to manage folders, upload videos, and refresh the library.";
+    $("unlockStudioBtn").textContent = "Unlock Rust Studio";
+    $("studioModal").dataset.setup = "0";
+  }
+  $("studioPasswordInput").value = "";
+  $("studioPasswordInput").focus();
+}
+
+async function unlockStudio() {
+  const pw = $("studioPasswordInput").value;
+  const setup = $("studioModal").dataset.setup === "1";
+  const errEl = $("studioError");
+  errEl.hidden = true;
+
+  if (!window.crypto?.subtle) {
+    errEl.textContent = "Web Crypto API requires HTTPS or localhost.";
+    errEl.hidden = false;
+    return;
+  }
+
+  const resp = await fetch("/api/studio/unlock", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: pw, setup }),
+  });
+  const data = await resp.json().catch(() => ({ ok: false, message: "Unlock failed" }));
+
+  if (!resp.ok || !data.ok) {
+    errEl.textContent = data.message || "Incorrect password.";
+    errEl.hidden = false;
+    return;
+  }
+
+  studioToken = data.session_token;
+  sessionStorage.setItem("rustok_studio_token", studioToken);
+  sessionStorage.setItem("rustok_studio_key", data.aes_key_b64);
+  studioAesKey = await importStudioKey(data.aes_key_b64);
+
+  await loadStudioWorkspace();
+}
+
+async function loadStudioWorkspace() {
+  const resp = await fetch("/api/studio/config", {
+    headers: { "X-Studio-Token": studioToken },
+  });
+  if (!resp.ok) return false;
+
+  const env = await resp.json();
+  const cfg = await studioDecrypt(env);
+
+  $("studioLockView").hidden = true;
+  $("studioWorkspace").hidden = false;
+  $("studioStatsLine").textContent = `${cfg.video_count} videos indexed across ${cfg.folders.length} path(s)`;
+  $("studioFoldersText").value = cfg.folders.join("\n");
+  $("studioMaxMbps").value = cfg.max_mbps;
+  $("studioProxyMb").value = cfg.proxy_above_mb;
+  $("studioBufferAhead").value = cfg.buffer_ahead;
+  $("studioScrollDelay").value = cfg.scroll_delay_ms;
+  $("studioNewPassword").value = "";
+
+  const sel = $("studioUploadFolder");
+  sel.innerHTML = "";
+  cfg.folders.forEach((f, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = f;
+    sel.appendChild(opt);
+  });
+
+  return true;
+}
+
+$("unlockStudioBtn")?.addEventListener("click", unlockStudio);
+$("studioPasswordInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") unlockStudio();
+});
+$("closeStudio")?.addEventListener("click", () => ($("studioModal").hidden = true));
+$("studioModal")?.addEventListener("click", (e) => {
+  if (e.target.id === "studioModal") $("studioModal").hidden = true;
+});
+$("profileStudioBtn")?.addEventListener("click", openRustStudio);
+
+$("studioRescanBtn")?.addEventListener("click", async () => {
+  if (!studioAesKey) return;
+  const env = await studioEncrypt({ action: "rescan" });
+  const resp = await fetch("/api/studio/rescan", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Studio-Token": studioToken,
+    },
+    body: JSON.stringify(env),
+  });
+  if (!resp.ok) {
+    toast("Session expired — please unlock again");
+    openRustStudio();
+    return;
+  }
+  const out = await studioDecrypt(await resp.json());
+  $("studioStatsLine").textContent = `${out.video_count} videos indexed`;
+  toast(`Refreshed! ${out.video_count} videos indexed`);
+  await load();
+});
+
+$("studioSaveConfigBtn")?.addEventListener("click", async () => {
+  if (!studioAesKey) return;
+  const folders = $("studioFoldersText")
+    .value.split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (folders.length === 0) {
+    toast("At least one folder path is required");
+    return;
+  }
+
+  const payload = {
+    folders,
+    max_mbps: Number($("studioMaxMbps").value || 0),
+    proxy_above_mb: Number($("studioProxyMb").value || 25),
+    buffer_ahead: Number($("studioBufferAhead").value || 1),
+    scroll_delay_ms: Number($("studioScrollDelay").value || 250),
+    new_password: $("studioNewPassword").value.trim() || null,
+  };
+
+  const env = await studioEncrypt(payload);
+  const resp = await fetch("/api/studio/config", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Studio-Token": studioToken,
+    },
+    body: JSON.stringify(env),
+  });
+  if (!resp.ok) {
+    toast("Failed to save folders.json");
+    return;
+  }
+  const out = await studioDecrypt(await resp.json());
+  toast(`Saved folders.json (${out.video_count} videos indexed)`);
+  await loadStudioWorkspace();
+  await load();
+});
+
+$("studioUploadBtn")?.addEventListener("click", async () => {
+  const input = $("studioFileInput");
+  const statusEl = $("studioUploadStatus");
+  if (!input.files || input.files.length === 0) {
+    toast("Select at least one video file first");
+    return;
+  }
+
+  const fd = new FormData();
+  fd.append("folder_index", $("studioUploadFolder").value || "0");
+  fd.append("subfolder", $("studioUploadSubfolder").value.trim());
+  for (const file of input.files) {
+    fd.append("file", file, file.name);
+  }
+
+  statusEl.textContent = `Uploading ${input.files.length} file(s)...`;
+  const resp = await fetch("/api/studio/upload", {
+    method: "POST",
+    headers: { "X-Studio-Token": studioToken },
+    body: fd,
+  });
+
+  if (!resp.ok) {
+    statusEl.textContent = "Upload failed (check file type or re-unlock Studio).";
+    return;
+  }
+
+  const out = await studioDecrypt(await resp.json());
+  input.value = "";
+  statusEl.textContent = `Uploaded ${out.saved.length} video(s). Library now has ${out.video_count} videos.`;
+  toast(`Uploaded ${out.saved.length} video(s)! 🦀`);
+  await load();
 });
 
 // ---------- Company -> rusTok Info Modal ----------
@@ -412,6 +775,17 @@ function resetFeedStream(startWithVideo = null) {
     activePool = allVideos.filter((v) => !!state.follows[v.creator]);
     $("feedFilterBanner").hidden = false;
     $("feedFilterLabel").textContent = "Following Feed";
+  } else if (activeFeedFilter?.type === "likes") {
+    activePool = allVideos.filter((v) => !!state.likes[v.id]);
+    $("feedFilterBanner").hidden = false;
+    $("feedFilterLabel").textContent = "Liked Videos";
+  } else if (activeFeedFilter?.type === "search") {
+    const q = activeFeedFilter.value;
+    activePool = allVideos.filter(
+      (v) => v.name.toLowerCase().includes(q) || v.creator.toLowerCase().includes(q)
+    );
+    $("feedFilterBanner").hidden = false;
+    $("feedFilterLabel").textContent = `Search: "${q}" (${activePool.length})`;
   } else {
     activePool = [...allVideos];
     $("feedFilterBanner").hidden = true;
@@ -449,23 +823,33 @@ function appendCardToFeed(v) {
 
 $("clearFeedFilter")?.addEventListener("click", () => {
   activeFeedFilter = null;
+  searchQuery = "";
+  if ($("sidebarSearchInput")) $("sidebarSearchInput").value = "";
+  if ($("mobileSearchInput")) $("mobileSearchInput").value = "";
+  $("searchClearBtn").hidden = true;
+  $("mobileTabForyou")?.classList.add("active");
+  $("mobileTabFollowing")?.classList.remove("active");
   resetFeedStream();
 });
 
-// ---------- Load data ----------
+// ---------- Load Data ----------
 async function load() {
   [allVideos, state] = await Promise.all([
-    apiFetch("/api/videos").then((r) => r.json()),
-    apiFetch("/api/state").then((r) => r.json()),
+    fetch("/api/videos").then((r) => r.json()),
+    fetch("/api/state").then((r) => r.json()),
   ]);
+
+  updateLoginUI();
 
   const params = new URLSearchParams(window.location.search);
   const sharedId = params.get("v");
   const startVid = sharedId ? allVideos.find((v) => v.id === sharedId) : null;
 
   resetFeedStream(startVid);
+  if (activeView === "likes") renderLikes();
   if (activeView === "explore") renderExplore();
   if (activeView === "following") renderFollowing();
+  if (activeView === "profile") renderProfile();
 }
 
 // ---------- Feed Card ----------
@@ -534,7 +918,7 @@ function buildCard(v, i) {
         <div class="icon">${icon("i-comment")}</div>
         <div class="count">${fmt(commentCount(v.id))}</div>
       </div>
-      <div class="rail-btn save-btn" title="Download full video">
+      <div class="rail-btn save-btn" title="Save video (uses cached stream when ready)">
         <div class="icon">${icon("i-save")}</div>
         <div class="count">Save</div>
       </div>
@@ -616,7 +1000,7 @@ function buildCard(v, i) {
 
   vid.addEventListener("error", () => {
     clearStallTimer(vid);
-    if (!vid.getAttribute("src")) return; // Ignore intentional abort-on-skip clears
+    if (!vid.getAttribute("src")) return;
     const retries = Number(card.dataset.retries || "0");
     if (retries < MAX_RETRIES) {
       const nextRetry = retries + 1;
@@ -638,7 +1022,6 @@ function buildCard(v, i) {
     }
   });
 
-  // Manual Retry button when a video hits max retries
   card.querySelector(".retry-btn")?.addEventListener("click", (e) => {
     e.stopPropagation();
     card.dataset.retries = "0";
@@ -688,7 +1071,7 @@ function buildCard(v, i) {
     }
   });
 
-  // Optional SD (720p proxy) <-> HD (original file) toggle when proxy exists
+  // SD (720p proxy) <-> HD (original file) toggle
   const qualityBtn = card.querySelector(".quality-pill");
   if (qualityBtn) {
     qualityBtn.addEventListener("click", (e) => {
@@ -739,15 +1122,21 @@ function buildCard(v, i) {
   // Comments
   card.querySelector(".comment-btn").addEventListener("click", () => openComments(v));
 
-  // Save -> Direct Full Download (no Range header -> 200 OK full file)
+  // Cache-First Save Button: reuses the exact loaded stream URL in browser cache first
   card.querySelector(".save-btn").addEventListener("click", () => {
+    const activeStreamUrl = vid.currentSrc || vid.getAttribute("src") || safeVideoUrl(v.id);
+    const cleanUrl = activeStreamUrl.split("?")[0];
     const a = document.createElement("a");
-    a.href = v.has_proxy ? safeHdVideoUrl(v.id) : safeVideoUrl(v.id);
+    a.href = cleanUrl;
     a.download = v.name;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    toast(`Downloading ${v.name}`);
+    toast(
+      vid.readyState >= 3
+        ? `Saving cached ${v.name}`
+        : `Downloading ${v.name}`
+    );
   });
 
   // Share -> Discord-compatible embed link
@@ -834,12 +1223,11 @@ function observeVideos() {
   feed.querySelectorAll(".video-card").forEach((c) => observer.observe(c));
 }
 
-// Floating Up / Down arrow buttons & keyboard shortcuts
 $("prevVideoBtn")?.addEventListener("click", () => scrollToVideo(currentIndex - 1));
 $("nextVideoBtn")?.addEventListener("click", () => scrollToVideo(currentIndex + 1));
 
 window.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT" || activeView !== "foryou") return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) || activeView !== "foryou") return;
   if (e.key === "ArrowDown" || e.key === "j") scrollToVideo(currentIndex + 1);
   if (e.key === "ArrowUp" || e.key === "k") scrollToVideo(currentIndex - 1);
   if (e.key === " ") {
@@ -853,6 +1241,31 @@ function scrollToVideo(i) {
   i = Math.max(0, Math.min(renderedCards.length - 1, i));
   feed.children[i]?.scrollIntoView({ behavior: "smooth" });
 }
+
+// ---------- Likes View (Replaces Shop) ----------
+function renderLikes() {
+  const grid = $("likesGrid");
+  if (!grid || !state) return;
+  const likedVideos = allVideos.filter((v) => !!state.likes[v.id]);
+  $("likesSubtitle").textContent = `${likedVideos.length} liked video(s) for @${state.user}`;
+  grid.innerHTML = "";
+
+  if (likedVideos.length === 0) {
+    grid.innerHTML = `<p style="color:#888">No liked videos yet. Double-tap or hit the heart icon on any video!</p>`;
+    return;
+  }
+
+  likedVideos.forEach((v) => {
+    const card = buildExploreCard(v, false, { type: "likes" });
+    grid.appendChild(card);
+  });
+}
+
+$("watchLikedBtn")?.addEventListener("click", () => {
+  activeFeedFilter = { type: "likes" };
+  switchView("foryou");
+  resetFeedStream();
+});
 
 // ---------- Explore View ----------
 function renderExplore() {
@@ -897,13 +1310,16 @@ function renderExplore() {
   heroEl.style.display = heroItems.length >= 3 ? "grid" : "none";
   const mainGridSource = heroItems.length >= 3 ? gridItems : filtered;
 
+  const filterObj =
+    exploreCategory === "All" ? null : { type: "creator", value: `@${exploreCategory}` };
+
   if (heroItems.length >= 3) {
-    heroItems.forEach((v) => heroEl.appendChild(buildExploreCard(v, true)));
+    heroItems.forEach((v) => heroEl.appendChild(buildExploreCard(v, true, filterObj)));
   }
-  mainGridSource.forEach((v) => gridEl.appendChild(buildExploreCard(v, false)));
+  mainGridSource.forEach((v) => gridEl.appendChild(buildExploreCard(v, false, filterObj)));
 }
 
-function buildExploreCard(v, isHero) {
+function buildExploreCard(v, isHero, filterOverride = null) {
   const card = document.createElement("div");
   card.className = "ex-card";
   const initial = v.folder.slice(0, 1).toUpperCase();
@@ -925,8 +1341,7 @@ function buildExploreCard(v, isHero) {
   `;
 
   card.addEventListener("click", () => {
-    activeFeedFilter =
-      exploreCategory === "All" ? null : { type: "creator", value: `@${exploreCategory}` };
+    activeFeedFilter = filterOverride;
     switchView("foryou");
     resetFeedStream(v);
   });
@@ -935,10 +1350,9 @@ function buildExploreCard(v, isHero) {
 }
 
 // ---------- Following View ----------
-function renderFollowing() {
-  const grid = $("followingGrid");
-  if (!grid || !state?.creators) return;
-  grid.innerHTML = "";
+function renderFollowing(targetGrid = $("followingGrid")) {
+  if (!targetGrid || !state?.creators) return;
+  targetGrid.innerHTML = "";
 
   state.creators.forEach((cr) => {
     const isFollowed = !!state.follows[cr.handle];
@@ -973,7 +1387,7 @@ function renderFollowing() {
       resetFeedStream();
     });
 
-    grid.appendChild(card);
+    targetGrid.appendChild(card);
   });
 }
 
@@ -981,6 +1395,50 @@ $("watchFollowedBtn")?.addEventListener("click", () => {
   activeFeedFilter = { type: "following" };
   switchView("foryou");
   resetFeedStream();
+});
+
+// ---------- Profile View ----------
+function renderProfile() {
+  if (!state) return;
+  const uname = state.user || "guest";
+  const authed = !!state.authenticated;
+
+  $("profileAvatarLg").textContent = uname.slice(0, 2).toUpperCase();
+  $("profileHandle").textContent = `@${uname}`;
+  const badge = $("profileAuthBadge");
+  badge.textContent = authed ? "Signed In" : "Guest Session";
+  badge.classList.toggle("authed", authed);
+
+  $("profileAuthBtn").textContent = authed ? "Switch Account" : "Log in / Create Account";
+  $("profileLogoutBtn").hidden = !authed;
+
+  const followingCount = Object.values(state.follows).filter(Boolean).length;
+  const likedVideos = allVideos.filter((v) => !!state.likes[v.id]);
+  const myCommentsCount = state.comments.filter((c) => c.author === `@${uname}`).length;
+
+  $("statFollowing").textContent = fmt(followingCount);
+  $("statLikes").textContent = fmt(likedVideos.length);
+  $("statComments").textContent = fmt(myCommentsCount);
+
+  const likedGrid = $("profileLikedGrid");
+  likedGrid.innerHTML = "";
+  if (likedVideos.length === 0) {
+    likedGrid.innerHTML = `<p style="color:#888">No liked videos yet.</p>`;
+  } else {
+    likedVideos.forEach((v) => likedGrid.appendChild(buildExploreCard(v, false, { type: "likes" })));
+  }
+
+  renderFollowing($("profileFollowingGrid"));
+}
+
+document.querySelectorAll("[data-ptab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-ptab]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    const isLiked = btn.dataset.ptab === "liked";
+    $("profileLikedGrid").hidden = !isLiked;
+    $("profileFollowingGrid").hidden = isLiked;
+  });
 });
 
 // ---------- Comments ----------
@@ -994,7 +1452,7 @@ $("closeComments").addEventListener("click", () => ($("commentsPanel").hidden = 
 
 function renderComments() {
   if (!currentPanelVideo) return;
-  const activeTag = `@${currentUser || "guest"}`;
+  const activeTag = `@${state?.user || "guest"}`;
   const list = state.comments.filter((c) => c.video === currentPanelVideo.id);
   $("commentsCount").textContent = `${list.length} comments`;
   const el = $("commentsList");
@@ -1023,7 +1481,7 @@ function renderComments() {
       refreshCardCounts();
     });
     row.querySelector(".del")?.addEventListener("click", async () => {
-      await apiFetch(`/api/comments/${c.id}`, { method: "DELETE" });
+      await fetch(`/api/comments/${c.id}`, { method: "DELETE" });
       state.comments = state.comments.filter((x) => x.id !== c.id);
       renderComments();
       refreshCardCounts();
@@ -1037,7 +1495,7 @@ async function submitComment() {
   if (!text || !currentPanelVideo) return;
   await post("/api/comments", { video: currentPanelVideo.id, text });
   $("commentText").value = "";
-  state = await apiFetch("/api/state").then((r) => r.json());
+  state = await fetch("/api/state").then((r) => r.json());
   renderComments();
   refreshCardCounts();
 }
@@ -1052,10 +1510,8 @@ function refreshCardCounts() {
   });
 }
 
-// sidebar dummy items
 document.querySelectorAll(".dummy").forEach((n) =>
   n.addEventListener("click", () => toast("Coming soon 🦀"))
 );
 
-updateLoginUI();
 load();
